@@ -14,7 +14,7 @@ _global_script_class_icons={
 
 [application]
 
-config/name="Demo13"
+config/name="Demo"
 run/main_scene="res://Game/Game.tscn"
 config/icon="res://icon.png"
 

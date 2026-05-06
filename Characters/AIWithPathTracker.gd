@@ -1,82 +1,112 @@
-"""
-继承自 AIBase 基类， AI 根据所跟踪目标的路径进行移动、跟随，该寻路方法原文来自 ABitAwake 的博文： 
-[Enemy AI: chasing a player without Navigation2D or A* pathfinding]
-原文链接： 
-[https://abitawake.com/news/articles/enemy-ai-chasing-a-player-without-navigation2d-or-a-star-pathfinding]
-Reddit ： [https://www.reddit.com/r/godot/comments/fxab0w/enemy_ai_tutorial_chasing_a_player_without/]
-在此方法基础上，本人进行了一定的修改，具体请参考本人博客相关文章：
-[http://liuqingwne.me]
-"""
 extends "res://Characters/AIBase.gd"
 
+# Time interval in seconds between recording the target's position
+export(float, 0.0, 10.0) var recordTimeInterval: float = 0.1
+# Maximum number of historical position points to store
+export(int, 1, 100) var maxTargetPositionRecords: int = 8
+# Minimum required spatial distance from the last recorded point to store a new one
+export(float, 0.0, 100.0) var minDistanceToRecord: float = 1.0
 
-export(float, 0.0, 10.0) var recordTimeInterval = 0.1    # 记录跟踪目标位置的时间间隔
-export(int, 1, 100) var maxTargetPositionRecords = 8     # 记录位置点的最大数量
-export(float, 0.0, 100.0) var minDistanceToRecord = 1.0  # 允许记录位置距离上一点的最小距离
+# RayCast2D references for checking line of sight and movement validity
+onready var _raycastTarget: RayCast2D = get_node("RayCastTarget") as RayCast2D
+onready var _raycastStatic: RayCast2D = get_node("RayCastStatic") as RayCast2D
+# Timer used to manage the frequency of recording the target's position
+onready var _trackTimer: Timer = get_node("TrackTimer") as Timer
 
-onready var _raycastTarget = $RayCastTarget as RayCast2D # 直接指向目标的检测射线
-onready var _raycastStatic = $RayCastStatic as RayCast2D # 指向记录下的目标移动点的射线
-onready var _trackTimer := $TrackTimer as Timer          # 跟踪记录位置计时器
-
-var _trackPoints := []           # 跟踪目标的位置点集合
-var _trackTarget : Node2D = null # 跟踪目标，可以用父类中的 target.get_ref() 代替
+# Array to hold the historical global positions of the target
+var _trackPoints: Array = []
+# Reference to the current node being tracked
+var _trackTarget: Node2D = null
 
 
 func _ready() -> void:
+	# Configure the timer's interval based on the exported variable
 	_trackTimer.wait_time = recordTimeInterval
 
 
-func _findMoveDirection(delta: float, target : Node2D) -> Vector2:
+func _findMoveDirection(delta: float, target: Node2D) -> Vector2:
+	# Keep a local reference to the target for the timer callback
 	_trackTarget = target
+	
+	# Ensure the tracking timer is actively running while following a target
 	if _trackTimer.is_stopped():
-		# 开启记录计时器
 		_trackTimer.start()
+		
+	var current_position: Vector2 = global_position
+	var target_position: Vector2 = target.global_position
+	var primary_direction: Vector2 = target_position - current_position
 	
-	var dir := target.global_position - self.global_position
-	# 更新射线的指向，强制更新检测结果，如果没有碰撞则优先按此方向移动
-	_raycastTarget.cast_to = dir
+	# Configure the direct line-of-sight raycast towards the target
+	_raycastTarget.cast_to = primary_direction
 	_raycastTarget.force_raycast_update()
-	# 如果AI与目标之间有碰撞或者不能移动，则开始检测记录下的目标行踪点数组
-	if _raycastTarget.is_colliding() && _raycastTarget.get_collider() != target || self.test_move(self.transform, moveSpeed * delta * dir.normalized()):
-		# 循环遍历所有记录点，寻找可以移动的点
-		for point in _trackPoints:
-			var newDir = point - self.global_position
-			# 更新射线指向记录点，强制更新检测结果
-			_raycastStatic.cast_to = newDir
-			_raycastStatic.force_raycast_update()
-			# 如果指向该点的射线有发生碰撞，可以移动，那么按该方向移动
-			if ! _raycastStatic.is_colliding() && ! self.test_move(self.transform, moveSpeed * delta * newDir.normalized()):
-				dir = newDir
-				break
 	
-	return dir.normalized()
+	# Determine if the direct path to the target is obstructed by an obstacle
+	var is_ray_obstructed: bool = _raycastTarget.is_colliding() and _raycastTarget.get_collider() != target
+	
+	# Check if the kinematic body would physically collide if it moved in the primary direction
+	var test_velocity: Vector2 = primary_direction.normalized() * moveSpeed * delta
+	var is_movement_blocked: bool = test_move(transform, test_velocity)
+	
+	# If the direct path is blocked visually or physically, evaluate alternative historical paths
+	if is_ray_obstructed or is_movement_blocked:
+		for historical_point in _trackPoints:
+			var point_vector: Vector2 = historical_point as Vector2
+			var alternative_direction: Vector2 = point_vector - current_position
+			
+			# Configure the secondary raycast to check the path to the historical point
+			_raycastStatic.cast_to = alternative_direction
+			_raycastStatic.force_raycast_update()
+			
+			var is_static_ray_clear: bool = not _raycastStatic.is_colliding()
+			
+			# Check if the kinematic body can physically move towards the historical point
+			var static_test_velocity: Vector2 = alternative_direction.normalized() * moveSpeed * delta
+			var is_static_movement_clear: bool = not test_move(transform, static_test_velocity)
+			
+			# If a clear alternative path is found, adopt it as the new movement direction and stop searching
+			if is_static_ray_clear and is_static_movement_clear:
+				primary_direction = alternative_direction
+				break
+				
+	return primary_direction.normalized()
 
 
 func _onLostTarget() -> void:
+	# Halt tracking processes when the target is no longer actively followed
 	_trackTimer.stop()
 	_trackTarget = null
 
 
 func _getPathPoints() -> Array:
+	# Return the recorded historical positions for debug rendering
 	return _trackPoints
 
 
 func _getRayPoints() -> Array:
-	return [_raycastTarget, _raycastStatic]
+	# Provide the raycast nodes to the debug drawer
+	var active_raycasts: Array = [_raycastTarget, _raycastStatic]
+	return active_raycasts
 
 
-# 每隔一段时间记录目标的位置
 func _on_TrackTimer_timeout() -> void:
-	if _trackTarget == null || ! is_instance_valid(_trackTarget):
+	# Validate the target reference before attempting to record its position
+	var is_target_invalid: bool = _trackTarget == null or not is_instance_valid(_trackTarget)
+	if is_target_invalid:
 		return
+		
+	var current_target_pos: Vector2 = _trackTarget.global_position
 	
-	if ! _trackPoints.empty():
-		var distance = _trackTarget.global_position.distance_to(_trackPoints[0])
-		if distance <= minDistanceToRecord:
+	# Verify that the target has moved far enough from the last recorded point
+	if not _trackPoints.empty():
+		var most_recent_point: Vector2 = _trackPoints.front()
+		var distance_from_last_record: float = current_target_pos.distance_to(most_recent_point)
+		
+		if distance_from_last_record <= minDistanceToRecord:
 			return
-	if _trackPoints.size() >= maxTargetPositionRecords:
+			
+	# Maintain the array size within the maximum allowed limit
+	while _trackPoints.size() >= maxTargetPositionRecords:
 		_trackPoints.pop_back()
-	
-	# 将当前目标的位置记录在数组的第一个位置
-	_trackPoints.push_front(_trackTarget.global_position)
-
+		
+	# Insert the newly validated position at the beginning of the history array
+	_trackPoints.push_front(current_target_pos)
